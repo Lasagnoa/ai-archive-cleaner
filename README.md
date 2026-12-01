@@ -6,7 +6,7 @@ Codex と Claude Code のローカルチャット履歴・専用保存領域の�
 
 ## ダウンロードと使い方
 
-[GitHub Releases](https://github.com/Lasagnoa/ai-archive-cleaner/releases/latest) から `AIArchiveCleaner.exe` をダウンロードして起動してください。Windows 10 / 11 対応。
+[GitHub Releases](https://github.com/Lasagnoa/ai-archive-cleaner/releases/latest) から Windows x64 用の ZIP をダウンロードして展開し、`AIArchiveCleaner.exe` を起動してください。付属の `AIArchiveCleaner` フォルダは exe と同じ場所に置いてください。Windows 10 / 11 対応。
 
 1. タイトルまたは左端のチェック欄をクリックして、削除するチャットを選びます。同名でも別のチャットIDは別項目です。
 2. 「削除」で範囲を確認します。毎回、対応する共通ログ・キャッシュと未使用のプロジェクト登録を整理します。
@@ -21,7 +21,7 @@ Codex と Claude Code のローカルチャット履歴・専用保存領域の�
 - **Claude Code** は標準の保存先と `CLAUDE_CONFIG_DIR` を扱います。会話JSONL、同じセッションのサブエージェント・ツール出力、ファイル履歴、添付画像、索引、入力履歴、対応するDesktopのCodeセッション記録を整理します。プロジェクトのメモリ、MCP・信頼設定、通常のClaude Desktopやクラウドの会話は保持します。[Anthropic の保存先一覧](https://code.claude.com/docs/en/claude-directory)
 - ログイン、Cookie、設定、スキル、プラグイン、外部ブラウザー、実際の作業プロジェクトを保持します。所有者不明の添付・共有履歴は個別削除の対象を特定できません。
 
-詳しい対象と制約は [仕様](SPEC.md) を参照してください。
+詳しい対象と制約は [仕様](Development/SPEC.md) を参照してください。
 
 ## エラーと未対応領域
 
@@ -39,16 +39,20 @@ Codex と Claude Code のローカルチャット履歴・専用保存領域の�
 
 ## 開発・検証・ビルド
 
-ソースのあるフォルダ（`Development` 構成では `Development`）で以下のコマンドを実行します。開発環境と exe のビルドには Python 3.13 を使用します。ソースからの実行には Python 3.11 以降が必要で、実行時の依存は標準ライブラリのみです。
+リポジトリのルートから以下のコマンドを実行します。開発と exe のビルドには Python 3.13 を使用します。ソースからの実行には Python 3.11 以降、Tkinter、`requirements.txt` の依存関係が必要です。
 
 ```powershell
+Set-Location Development
 py -3.13 -m venv .venv
-.\.venv\Scripts\python.exe app.py
-.\.venv\Scripts\python.exe -m unittest -v test_cleanup
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\run.bat
+.\.venv\Scripts\python.exe -B -m unittest -v test_cleanup
 .\build_exe.ps1 -InstallDependencies
 ```
 
-既存環境で依存が揃っていれば `.\build_exe.ps1` だけでビルドできます。テストに失敗した場合はビルドを中止します。`Development` からビルドすると、プロジェクト直下の `Release/AIArchiveCleaner.exe` に出力します。単独でクローンしたフォルダでは `dist/AIArchiveCleaner.exe` に出力します。PyInstaller はソースと同じフォルダの `.venv` にインストールします。
+依存関係が揃っていれば `.\build_exe.ps1` だけでビルドできます。テストに成功すると、`Release/AIArchiveCleaner.exe` と `Release/AIArchiveCleaner/` に出力します。配布・移動するときはこの2項目を一緒にコピーします。Python と Tcl/Tk は付属フォルダから読み込みます。
+
+検索条件・並べ替え・列順は起動中のみ有効です。削除を確定した場合に限り、対象の Codex・Claude Code データを元の保存先で更新します。SQLite の作業ファイルと JSON の置換用ファイルは、更新対象のファイルと同じ場所で処理します。
 
 テストは隔離されたダミーデータを使い、本物の会話や設定を削除しません。認証・Cookie・設定の保持、旧DB、孤立カタログ、部分失敗、読み取り専用ファイル、リンク境界を確認します。
 

@@ -483,7 +483,7 @@ class CleanupTests(CleanupFixture):
         self.assertTrue(log.exists())
 
     def test_process_probe_failure_is_not_assumed_stopped(self):
-        with patch.object(app, "run_hidden", side_effect=OSError("probe unavailable")):
+        with patch.object(app.psutil, "process_iter", side_effect=OSError("probe unavailable")):
             with self.assertRaises(OSError):
                 app.process_running("codex.exe")
 
@@ -532,6 +532,31 @@ class CleanupTests(CleanupFixture):
         self.assertNotIn(b"PRIVATE_SENTINEL_XYZ", p.read_bytes())
         wal = Path(str(p) + "-wal")
         self.assertFalse(wal.exists() and wal.stat().st_size)
+
+    @unittest.skipUnless(os.name == "nt", "Windows SQLite file sharing")
+    def test_reading_wal_database_does_not_create_sidecars(self):
+        path = self.home / "state_5.sqlite"
+        orphan = self.home / "state_6.sqlite"
+        wal = path.with_name(path.name + "-wal")
+        orphan_wal = orphan.with_name(orphan.name + "-wal")
+        with closing(sqlite3.connect(path)) as writer:
+            writer.executescript("PRAGMA journal_mode=WAL; CREATE TABLE items(value); INSERT INTO items VALUES(1);")
+            orphan.write_bytes(path.read_bytes())
+            orphan_wal.write_bytes(wal.read_bytes())
+            with cc.connect(path) as reader:
+                self.assertEqual(reader.execute("SELECT * FROM items").fetchall(), [(1,)])
+        with cc.connect(path) as reader:
+            self.assertEqual(reader.execute("SELECT * FROM items").fetchall(), [(1,)])
+        with cc.connect(orphan) as reader:
+            self.assertEqual(reader.execute("SELECT * FROM items").fetchall(), [(1,)])
+        self.assertEqual(set(self.home.iterdir()), {path, orphan, orphan_wal})
+
+    def test_relative_rollout_uses_codex_home(self):
+        rollout = self.file(self.home / "sessions" / f"rollout-{T1}.jsonl")
+        db = self.state()
+        with closing(sqlite3.connect(db)) as writer, writer:
+            writer.execute("UPDATE threads SET rollout_path=? WHERE id=?", (str(rollout.relative_to(self.home)), T1))
+        self.assertEqual([row[2] for row in cc.list_threads(self.storage) if row[0] == T1], [str(rollout)])
 
     def test_nonempty_manual_review_data_prevents_success(self):
         p = self.file(self.home / "cleanup_backups/sensitive.backup")
@@ -951,6 +976,26 @@ class AttachmentCleanupTests(CleanupFixture):
                 self.assertEqual(cc.database_rows(path, clean=True), warning)
                 self.assertIn(warning[0], cc.inspect_remaining(self.storage))
                 self.assertCountEqual(self.rows(path, table), before)
+
+
+@unittest.skipUnless(os.name == "nt", "Windows executable paths")
+class ProcessLookupTests(unittest.TestCase):
+    def test_process_probes_only_match_codex_package_and_claude_entry_script(self):
+        def process(pid, name, executable, args):
+            return Mock(pid=pid, info={"name": name}, exe=Mock(return_value=executable), cmdline=Mock(return_value=args))
+
+        codex = r"C:\apps\OpenAI.Codex_Test\app\ChatGPT.exe"
+        claude = r"C:\npm files\@anthropic-ai\claude-code\cli.js"
+        processes = [
+            process(1, "ChatGPT.exe", codex, [codex]),
+            process(2, "ChatGPT.exe", codex, [codex, "--type=renderer"]),
+            process(3, "ChatGPT.exe", r"C:\apps\other\ChatGPT.exe", []),
+            process(4, "node.exe", "node.exe", ["node.exe", claude]),
+            process(5, "node.exe", "node.exe", ["node.exe", "other.js", claude]),
+        ]
+        with patch.object(app.psutil, "process_iter", return_value=processes):
+            self.assertEqual(app.codex_desktop_process_ids(), ["1"])
+            self.assertEqual(app.claude_node_process_ids(), ["4"])
 
 
 if __name__ == "__main__":

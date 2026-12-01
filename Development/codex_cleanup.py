@@ -6,13 +6,15 @@ selection with verification. Unknown database tables are reported, not erased.
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
 import sqlite3
 import stat
 import tomllib
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from ctypes import wintypes
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote
@@ -72,6 +74,22 @@ def lexical(path: Path) -> Path:
               and value[4].isalpha() and value[5:7] == ":\\"):
             value = value[4:]
     return Path(os.path.abspath(value))
+
+
+def external_directory(variable: str, default: Path) -> Path:
+    path = Path(os.environ.get(variable) or default).expanduser()
+    if not path.is_absolute():
+        raise ValueError(f"{variable} requires an absolute directory: {path}")
+    return lexical(path)
+
+
+def transcript_path(home: Path, value: str) -> Path:
+    path = Path(value)
+    if path.is_absolute():
+        return path
+    if path.anchor:
+        raise ValueError(f"Incomplete transcript path: {value}")
+    return lexical(home / path)
 
 
 def beneath(path: Path, root: Path) -> bool:
@@ -175,7 +193,9 @@ def documents_folder(user: Path) -> Path:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
                                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as key:
                 value, _ = winreg.QueryValueEx(key, "Personal")
-            return Path(os.path.expandvars(value))
+            path = Path(os.path.expandvars(value))
+            if path.is_absolute():
+                return path
         except OSError:
             pass
     return user / "Documents"
@@ -194,7 +214,7 @@ class Storage:
     @classmethod
     def discover(cls) -> "Storage":
         user = Path.home()
-        home = lexical(Path(os.environ.get("CODEX_HOME", str(user / ".codex"))))
+        home = external_directory("CODEX_HOME", user / ".codex")
         if home in {lexical(user), Path(home.anchor)}:
             raise ValueError("CODEX_HOME must be a dedicated application directory")
         conf = home / "config.toml"
@@ -203,9 +223,11 @@ class Storage:
             if not value:
                 return None
             path = Path(os.path.expandvars(str(value))).expanduser()
+            if path.anchor and not path.is_absolute():
+                raise ValueError(f"Incomplete Codex storage path: {path}")
             return lexical(path if path.is_absolute() else home / path)
-        return cls(home, user, Path(os.environ.get("APPDATA", str(user / "AppData/Roaming"))),
-                   Path(os.environ.get("LOCALAPPDATA", str(user / "AppData/Local"))),
+        return cls(home, user, external_directory("APPDATA", user / "AppData/Roaming"),
+                   external_directory("LOCALAPPDATA", user / "AppData/Local"),
                    documents_folder(user) / "Codex",
                    configured(os.environ.get("CODEX_SQLITE_HOME") or data.get("sqlite_home")),
                    configured(data.get("log_dir")))
@@ -329,14 +351,66 @@ def databases(storage: Storage):
     return unique_paths(found)
 
 
+def open_without_writer(path):
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel32.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    handle = create(str(path), 0x80000000, 1, None, 3, 0, None)  # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING
+    if handle != ctypes.c_void_p(-1).value:
+        close = kernel32.CloseHandle
+        close.argtypes = (wintypes.HANDLE,)
+        return handle, close
+    error = ctypes.get_last_error()
+    if error != 32:  # ERROR_SHARING_VIOLATION
+        raise OSError(0, ctypes.FormatError(error).strip(), str(path), error)
+    return None, None
+
+
+@contextmanager
 def connect(path: Path, readonly: bool = True):
-    reject_links(lexical(path))
-    for suffix in ("-wal", "-shm", "-journal"):
-        reject_links(lexical(Path(str(path) + suffix)))
-    con = sqlite3.connect(path.resolve().as_uri() + ("?mode=ro" if readonly else "?mode=rw"), uri=True, timeout=2)
-    if readonly:
-        con.execute("pragma query_only=ON")
-    return con
+    path = lexical(path)
+    wal, shm, journal = (Path(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal"))
+    for entry in (path, wal, shm, journal):
+        reject_links(entry)
+    try:
+        with ExitStack() as stack:
+            options = "mode=ro" if readonly else "mode=rw"
+            private_wal = False
+            if readonly and os.name == "nt":
+                handle, close = open_without_writer(path)
+                if handle is None:
+                    # Pin both existing files against deletion before SQLite opens them.
+                    try:
+                        stack.enter_context(wal.open("rb"))
+                        stack.enter_context(shm.open("rb"))
+                    except FileNotFoundError as exc:
+                        raise sqlite3.OperationalError("Database is in use. Close its application and retry.") from exc
+                    options += "&readonly_shm=1"
+                else:
+                    stack.callback(close, handle)
+                    if wal.exists():
+                        stack.enter_context(wal.open("rb"))
+                        # The Windows handle excludes writers while SQLite reads any WAL into memory.
+                        options += "&vfs=win32-longpath-none"
+                        private_wal = True
+                    elif journal.exists():
+                        with path.open("rb") as header:
+                            header.seek(18)
+                            if header.read(2) != b"\x01\x01":
+                                raise sqlite3.OperationalError("Database journal needs recovery in Codex.")
+                    else:
+                        options += "&immutable=1"
+            con = stack.enter_context(closing(sqlite3.connect(path.as_uri() + "?" + options, uri=True, timeout=2)))
+            if private_wal:
+                con.execute("pragma locking_mode=exclusive")
+            con.execute("pragma temp_store=MEMORY")
+            if readonly:
+                con.execute("pragma query_only=ON")
+            yield con
+    except sqlite3.Error as exc:
+        raise type(exc)(f"{path}: {exc}") from exc
 
 
 def schema(con):
@@ -394,9 +468,8 @@ def database_rows(path: Path, ids=None, *, clean=False, logs_only=False, project
         if path.stat().st_size:
             return [f"Unsupported database (preserved): {path.name}"]
         return []
-    con = connect(path, readonly=not clean)
     pending = []
-    try:
+    with connect(path, readonly=not clean) as con, con:
         if clean:
             con.execute("pragma secure_delete=ON")
             con.execute("begin immediate")
@@ -455,12 +528,6 @@ def database_rows(path: Path, ids=None, *, clean=False, logs_only=False, project
             row = con.execute("pragma wal_checkpoint(TRUNCATE)").fetchone()
             if row and row[0]:
                 raise sqlite3.OperationalError(f"WAL checkpoint busy: {path}")
-    except Exception:
-        if clean:
-            con.rollback()
-        raise
-    finally:
-        con.close()
     return pending
 
 
@@ -668,13 +735,10 @@ def stored_settings(storage):
         yield from entries(json.loads(path.read_text(encoding="utf-8-sig")))
     for db in databases(storage):
         if family(db) == "global":
-            con = connect(db)
-            try:
+            with connect(db) as con:
                 for _, key, raw in global_settings(con, db):
                     if atom_container(key) or setting_name(key) in GLOBAL_KEYS or setting_name(key).startswith(GLOBAL_PREFIXES):
                         yield from entries({key: json.loads(raw)})
-            finally:
-                con.close()
 
 
 def metadata_ids(storage, ids):
@@ -728,8 +792,7 @@ def projectless_outputs(storage, ids, keep_paths=()):
     selected_ids = mappings if ids is None else ids
     other_chat_paths = [lexical(Path(cwd)) for tid, cwd in hints if tid not in selected_ids]
     for db in (p for p in paths if family(p) == "state"):
-        con = connect(db)
-        try:
+        with connect(db) as con:
             tables = schema(con)
             if "path" in tables.get("project_roots", set()):
                 for (path,) in con.execute("select path from project_roots"):
@@ -739,8 +802,6 @@ def projectless_outputs(storage, ids, keep_paths=()):
                 for tid, cwd in con.execute("select id,cwd from threads where cwd is not null"):
                     if tid not in selected_ids and isinstance(cwd, str) and Path(cwd).is_absolute():
                         other_chat_paths.append(lexical(Path(cwd)))
-        finally:
-            con.close()
     targets = []
     for tid in (mappings if ids is None else ids):
         values = mappings.get(tid, set())
@@ -919,8 +980,7 @@ def list_threads(storage):
     for path in databases(storage):
         if family(path) != "state":
             continue
-        con = connect(path)
-        try:
+        with connect(path) as con:
             tables = schema(con)
             if "threads" not in tables:
                 continue
@@ -928,11 +988,11 @@ def list_threads(storage):
             for row in con.execute("select " + ",".join(quote(c) if c in cols else "NULL"
                                    for c in ("id", "title", "rollout_path", "archived", "updated_at", "cwd", "name")) + " from threads"):
                 tid, title, rollout, archived, updated, cwd, name = row
+                if rollout and not Path(rollout).is_absolute():
+                    rollout = str(transcript_path(storage.home, rollout))
                 key = (tid, rollout)
                 if key not in records or (updated or 0) > records[key][4]:
                     records[key] = (tid, name or title or tid, rollout or "", archived or 0, updated or 0, cwd or "")
-        finally:
-            con.close()
     # A deleted transcript may leave only a Desktop catalog or history projection.
     # Keep these selectable so a retry does not require wiping every other task.
     known_ids = {r[0] for r in records.values()}
@@ -940,8 +1000,7 @@ def list_threads(storage):
         kind = family(path)
         if kind not in {"catalog", "thread_history", "summaries"}:
             continue
-        con = connect(path)
-        try:
+        with connect(path) as con:
             tables = schema(con)
             if kind == "catalog" and "local_thread_catalog" in tables:
                 cols = tables["local_thread_catalog"]
@@ -966,8 +1025,6 @@ def list_threads(storage):
                 if tid and tid not in known_ids:
                     records[(tid, "")] = (tid, title or f"History: {tid}", "", 0, updated or 0, cwd or "")
                     known_ids.add(tid)
-        finally:
-            con.close()
     indexed_paths = {lexical(Path(r[2])) for r in records.values() if r[2]}
     for root in (storage.home / "sessions", storage.home / "archived_sessions"):
         for p in files_under(root):
@@ -1002,7 +1059,7 @@ def delete_selected(storage, ids: set[str], rollout_paths: list[str], *, keep_pa
     for value in rollout_paths:
         if not value:
             continue  # DB-only orphan row can still be removed.
-        p = lexical(Path(value))
+        p = lexical(transcript_path(storage.home, value))
         root = next((r for r in [storage.home / "sessions", storage.home / "archived_sessions"]
                      if beneath(p, lexical(r)) and p != lexical(r)), None)
         if root is None:

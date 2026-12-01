@@ -15,8 +15,10 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import messagebox, ttk
 
+import psutil
 
-APP_VERSION = "1.2.3"
+
+APP_VERSION = "1.2.4"
 APP_NAME = f"AI Archive Cleaner {APP_VERSION}"
 
 COLOR_BG = "#171a1e"
@@ -155,10 +157,8 @@ class CleanRecord:
 
     @property
     def size_label(self) -> str:
-        if not self.path:
-            return tr("none")
         path = Path(self.path)
-        if not path.exists():
+        if not path.is_absolute() or not path.exists():
             return tr("none")
         try:
             size = path_size(path)
@@ -197,64 +197,67 @@ def format_size(size: int) -> str:
     return f"{size} B"
 
 
-def run_hidden(command: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+def run_hidden(command: list[str]) -> None:
+    if os.name == "nt":
+        system_dir = ctypes.create_unicode_buffer(260)
+        if not 0 < ctypes.windll.kernel32.GetSystemDirectoryW(system_dir, len(system_dir)) < len(system_dir):
+            raise ctypes.WinError()
+        name, *args = command
+        command = [str(Path(system_dir.value) / (name + ".exe")), *args]
+    subprocess.run(
         command,
-        capture_output=True,
-        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         check=False,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
 
 
 def process_running(image_name: str) -> bool:
-    result = run_hidden(["tasklist", "/FI", f"IMAGENAME eq {image_name}"])
-    if result.returncode:
-        raise RuntimeError("Unable to verify running applications")
-    return image_name.lower() in result.stdout.lower()
+    psutil.process_iter.cache_clear()
+    return any((process.info["name"] or "").lower() == image_name.lower()
+               for process in psutil.process_iter(["name"]))
 
 
 def codex_desktop_process_ids() -> list[str]:
     """Return only the ChatGPT.exe processes belonging to the Codex MSIX package."""
     if os.name != "nt":
         return []
-    command = [
-        "powershell",
-        "-NoProfile",
-        "-Command",
-        (
-            "$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process | Where-Object { "
-            "$_.Name -ieq 'ChatGPT.exe' -and "
-            "$_.ExecutablePath -like '*\\OpenAI.Codex_*\\app\\ChatGPT.exe' -and "
-            "$_.CommandLine -notmatch '\\s--type=' "
-            "} | ForEach-Object { $_.ProcessId }"
-        ),
-    ]
-    result = run_hidden(command)
-    if result.returncode:
-        raise RuntimeError("Unable to verify Codex Desktop process state")
-    return [line.strip() for line in result.stdout.splitlines() if line.strip().isdigit()]
+    psutil.process_iter.cache_clear()
+    pids = []
+    for process in psutil.process_iter(["name"]):
+        if (process.info["name"] or "").lower() != "chatgpt.exe":
+            continue
+        try:
+            parts = tuple(part.lower() for part in Path(process.exe()).parts[-3:])
+            if (len(parts) == 3 and parts[0].startswith("openai.codex_") and parts[1:] == ("app", "chatgpt.exe")
+                    and not any(arg.lower().startswith("--type=") for arg in process.cmdline()[1:])):
+                pids.append(str(process.pid))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return pids
 
 
 def process_id_running(process_id: str) -> bool:
-    result = run_hidden(["tasklist", "/FI", f"PID eq {process_id}", "/NH"])
-    if result.returncode:
-        raise RuntimeError("Unable to verify stopped processes")
-    return process_id in result.stdout
+    return psutil.pid_exists(int(process_id))
 
 
 def claude_node_process_ids() -> list[str]:
     # Older npm installs run the CLI in node.exe. Only match the Node entry script.
     if os.name != "nt":
         return []
-    command = r"""$ErrorActionPreference = 'Stop'
-Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object {
-    $_.CommandLine -match '^\s*(?:"[^"]+"|\S+)\s+(?:"[^"]*[\\/]@anthropic-ai[\\/]claude-code[\\/]cli\.js"|[^\s"]*[\\/]@anthropic-ai[\\/]claude-code[\\/]cli\.js)(?:\s|$)'
-} | ForEach-Object { $_.ProcessId }"""
-    result = run_hidden(["powershell", "-NoProfile", "-Command", command])
-    if result.returncode:
-        raise RuntimeError("Unable to verify Claude Code process state")
-    return [line.strip() for line in result.stdout.splitlines() if line.strip().isdigit()]
+    psutil.process_iter.cache_clear()
+    pids = []
+    for process in psutil.process_iter(["name"]):
+        if (process.info["name"] or "").lower() != "node.exe":
+            continue
+        try:
+            args = process.cmdline()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        if len(args) > 1 and Path(args[1]).as_posix().lower().endswith("/@anthropic-ai/claude-code/cli.js"):
+            pids.append(str(process.pid))
+    return pids
 
 
 def stop_processes(image_names: list[str], process_ids: list[str] | None = None) -> None:
@@ -279,11 +282,11 @@ def home() -> Path:
 
 
 def appdata_roaming() -> Path:
-    return Path(os.environ.get("APPDATA", str(home() / "AppData" / "Roaming")))
+    return cc.external_directory("APPDATA", home() / "AppData/Roaming")
 
 
 def appdata_local() -> Path:
-    return Path(os.environ.get("LOCALAPPDATA", str(home() / "AppData" / "Local")))
+    return cc.external_directory("LOCALAPPDATA", home() / "AppData/Local")
 
 
 def codex_storage() -> cc.Storage:
@@ -295,7 +298,7 @@ def codex_home() -> Path:
 
 
 def claude_home() -> Path:
-    root = cc.lexical(Path(os.environ.get("CLAUDE_CONFIG_DIR") or home() / ".claude"))
+    root = cc.external_directory("CLAUDE_CONFIG_DIR", home() / ".claude")
     if root == cc.lexical(home()) or root == Path(root.anchor):
         raise ValueError("CLAUDE_CONFIG_DIR must be a dedicated application directory")
     return root
@@ -529,6 +532,10 @@ def cleanup_records(selected, current, *, full):
 
 
 class App(tk.Tk):
+    def readprofile(self, baseName, className):
+        # Tkinter's default profile lookup can execute scripts from the working directory.
+        pass
+
     def __init__(self) -> None:
         super().__init__()
         self.title(APP_NAME)
@@ -751,9 +758,9 @@ class App(tk.Tk):
         if column == "updated":
             return record.updated_at
         if column == "size":
-            if not record.path:
-                return -1
             path = Path(record.path)
+            if not path.is_absolute():
+                return -1
             try:
                 return path_size(path)
             except OSError:
@@ -909,7 +916,7 @@ class App(tk.Tk):
                 return "break"
             raw_path = record.cwd if column == "cwd" else record.path
             path = Path(raw_path) if raw_path else None
-            if path and path.exists():
+            if path and path.is_absolute() and path.exists():
                 os.startfile(path if path.is_dir() else path.parent)
             return "break"
         return None
@@ -1083,7 +1090,10 @@ def main() -> int:
         app.mainloop()
         return 0
     except Exception as exc:
-        messagebox.showerror(APP_NAME, str(exc))
+        if os.name == "nt":
+            ctypes.windll.user32.MessageBoxW(None, str(exc), APP_NAME, 0x10)
+        else:
+            messagebox.showerror(APP_NAME, str(exc))
         return 1
 
 

@@ -6,7 +6,7 @@ A Windows 10/11 GUI for deleting local Codex and Claude Code chats, artifacts in
 
 ## Usage
 
-Download `AIArchiveCleaner.exe` from [Releases](https://github.com/Lasagnoa/ai-archive-cleaner/releases/latest).
+Download and extract the Windows x64 ZIP from [Releases](https://github.com/Lasagnoa/ai-archive-cleaner/releases/latest), then run `AIArchiveCleaner.exe`. Keep the included `AIArchiveCleaner` folder beside the executable.
 Click a title or its checkbox, then choose Delete. Shared logs/caches and unused project registrations are included each time. Selecting every local chat, or confirming cleanup with an empty inventory, also removes supported residual history and saved project selections. Hidden chats and chats created during confirmation are retained. No backup is created.
 
 ## Cleanup scope
@@ -27,16 +27,20 @@ This is not a disk sanitization tool. SQLite cleanup uses secure_delete, VACUUM,
 
 ## Development and build
 
-Run these commands in the source directory (`Development` in the project layout). Use Python 3.13 for development and exe builds. Running from source requires Python 3.11 or later and uses only the standard library.
+Run these commands from the repository root. Use Python 3.13 for development and executable builds. Running from source requires Python 3.11 or later, Tkinter, and the dependencies in `requirements.txt`.
 
 ```powershell
+Set-Location Development
 py -3.13 -m venv .venv
-.\.venv\Scripts\python.exe app.py
-.\.venv\Scripts\python.exe -m unittest -v test_cleanup
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\run.bat
+.\.venv\Scripts\python.exe -B -m unittest -v test_cleanup
 .\build_exe.ps1 -InstallDependencies
 ```
 
-Use `.\build_exe.ps1` when dependencies are already installed. Tests run before packaging; a failure stops the build. Building from `Development` writes `Release/AIArchiveCleaner.exe` in the project root. A standalone checkout builds to `dist/AIArchiveCleaner.exe`. Build dependencies are installed in the `.venv` next to the source.
+Use `.\build_exe.ps1` when dependencies are already installed. After the tests pass, the build writes `Release/AIArchiveCleaner.exe` and `Release/AIArchiveCleaner/`. Keep both items together when distributing or moving the application. The bundled folder supplies Python and Tcl/Tk.
+
+Search, sorting, and column order last for the current session. Confirmed cleanup updates the targeted Codex and Claude Code data in their original locations. SQLite working files and temporary JSON replacements are created alongside the files being updated.
 Tests use isolated dummy data and never delete real chat history.
 
 ## License

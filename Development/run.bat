@@ -2,8 +2,8 @@
 setlocal
 cd /d "%~dp0"
 if exist ".venv\Scripts\python.exe" (
-    ".venv\Scripts\python.exe" app.py
+    ".venv\Scripts\python.exe" -B app.py
 ) else (
-    python app.py
+    python -B app.py
 )
 endlocal

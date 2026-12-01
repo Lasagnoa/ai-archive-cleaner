@@ -1,6 +1,5 @@
 """Remove unused local Codex project registrations without touching project directories."""
 import json
-from contextlib import closing
 from pathlib import Path
 
 import codex_cleanup as cc
@@ -85,7 +84,7 @@ def unused_projects(storage, retained, external_paths=()):
         kind = cc.family(path)
         if kind not in ("state", "catalog"):
             continue
-        with closing(cc.connect(path)) as con:
+        with cc.connect(path) as con:
             tables = cc.schema(con)
             if kind == "state":
                 if "id" in tables.get("projects", set()):
