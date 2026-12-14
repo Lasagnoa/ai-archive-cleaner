@@ -12,6 +12,7 @@ Click a title or its checkbox, then choose Delete. Shared logs/caches and unused
 ## Cleanup scope
 
 - Codex transcripts, indexes, SQLite records, JSON state and known chat-owned artifacts are matched by ID. The cleaner supports legacy JSON, account-specific state and version 1 of the desktop global SQLite database.
+- Codex turn metadata in `turn_metadata_1.sqlite` (format 4096) is also removed by chat ID. If an earlier version stopped during cleanup, select the affected chats again. When only metadata remains and the title is unavailable, the list shows `History: <chat ID>`.
 - Explicitly mapped chat folders in `Documents/Codex` include any Git repositories and uncommitted files inside them. Registered workspaces, directories shared with retained chats, and external working directories are protected.
 - Project registration cleanup checks retained chat IDs, project assignments and working directories. When a retained chat cannot be located, registrations are preserved.
 - Claude Code cleanup covers local transcripts, session-specific subagents and tool outputs, prompt history, file checkpoints, attachments and known desktop Code metadata. The default directory and `CLAUDE_CONFIG_DIR` are supported. Project memory, authentication, trust and MCP configuration are preserved. [Anthropic's storage reference](https://code.claude.com/docs/en/claude-directory)

@@ -50,6 +50,7 @@ PROJECT_EXECUTION_KEYS = {"new-task-execution-by-account-project", "new-task-rem
 GLOBAL_KEYS = HISTORY_KEYS | PROJECT_KEYS | PROJECT_EXECUTION_KEYS | SIDEBAR_ORDERS | SIDEBAR_GROUPS
 GLOBAL_PREFIXES = HISTORY_PREFIXES + ("sidebar-project-expanded-v1-",)
 GLOBAL_DB = ".codex-global-state.sqlite"
+TURN_METADATA_DB = "turn_metadata_1.sqlite"
 CACHE_DIRS = (
     "Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache",
     "Crashpad", "sentry", "Shared Dictionary", "logs",
@@ -289,6 +290,8 @@ RULES = {
     },
     "thread_history": {"thread_turns": ("thread_id",), "thread_items": ("thread_id",),
                        "thread_history_projection_state": ("thread_id",), "thread_realtime_items": ("thread_id",)},
+    # Selected facts cascade from their parent turn. Full cleanup also removes orphan facts.
+    "turn_metadata": {"turns": ("rollout",), "facts": ()},
     "logs": {"logs": ("thread_id",)},
     "goals": {"thread_goals": ("thread_id",), "thread_goal_continuation_deferrals": ("thread_id",)},
     "memories": {"jobs": ("job_key",), "stage1_outputs": ("thread_id",)},
@@ -312,6 +315,16 @@ SAFE_TABLES = {
 
 # Column name, declared type, NOT NULL, default and position in the primary key.
 HISTORY_TABLE_COLUMNS = {
+    ("turn_metadata", "turns"): {
+        ("id", "INTEGER", 0, None, 1), ("rollout", "TEXT", 1, None, 0),
+        ("turn_id", "TEXT", 1, None, 0), ("position", "INTEGER", 1, None, 0),
+        ("final_agent_ordinal", "INTEGER", 0, None, 0),
+    },
+    ("turn_metadata", "facts"): {
+        ("turn", "INTEGER", 1, None, 1), ("ordinal", "INTEGER", 1, None, 2),
+        ("fact_index", "INTEGER", 1, None, 3), ("item_id", "TEXT", 0, None, 0),
+        ("payload", "BLOB", 0, None, 0),
+    },
     ("catalog", "active_chat_turns"): {
         ("profile", "TEXT", 1, None, 1), ("account_id", "TEXT", 1, None, 2),
         ("user_id", "TEXT", 1, None, 3), ("thread_id", "TEXT", 1, None, 4),
@@ -332,6 +345,8 @@ HISTORY_TABLE_COLUMNS = {
 def family(path: Path) -> str | None:
     if path.name == GLOBAL_DB:
         return "global"
+    if path.name == TURN_METADATA_DB:
+        return "turn_metadata"
     m = re.fullmatch(r"(state|thread_history|logs|goals|memories|queue)_\d+\.sqlite", path.name)
     if m:
         return m[1]
@@ -435,7 +450,23 @@ def supported_table_schema(con, kind, table, columns):
                                'from pragma_foreign_key_list(?)', (table,)).fetchall()
     if table == "thread_attachments":
         return foreign_keys == [("threads", "thread_id", "id", "NO ACTION", "CASCADE")]
+    if kind == "turn_metadata" and table == "facts":
+        return foreign_keys == [("turns", "turn", "id", "NO ACTION", "CASCADE")]
     return not foreign_keys
+
+
+def supported_turn_metadata(con, tables):
+    # Validate both sides before allowing a cascading delete.
+    turn_key = con.execute("""
+        SELECT col.name, col.coll FROM pragma_index_list('turns') idx, pragma_index_xinfo(idx.name) col
+        WHERE idx.origin='u' AND col.key ORDER BY col.seqno
+    """).fetchall()
+    return (con.execute("pragma user_version").fetchone() == (4096,)
+            and tables.keys() == RULES["turn_metadata"].keys()
+            and turn_key == [("rollout", "BINARY"), ("turn_id", "BINARY")]
+            and not con.execute("select 1 from sqlite_schema where type in ('trigger','view')").fetchone()
+            and all(supported_table_schema(con, "turn_metadata", name, cols)
+                    for name, cols in tables.items()))
 
 
 def predicates(kind, table, columns, ids):
@@ -464,13 +495,17 @@ def database_rows(path: Path, ids=None, *, clean=False, logs_only=False, project
     kind = family(path)
     if logs_only and kind != "logs":
         return []
-    if kind is None:
-        if path.stat().st_size:
-            return [f"Unsupported database (preserved): {path.name}"]
+    if kind in (None, "turn_metadata") and not path.stat().st_size:
         return []
+    if kind is None:
+        return [f"Unsupported database (preserved): {path.name}"]
     pending = []
     with connect(path, readonly=not clean) as con, con:
         if clean:
+            if kind == "turn_metadata":
+                con.execute("pragma foreign_keys=ON")
+                if con.execute("pragma foreign_keys").fetchone() != (1,):
+                    raise sqlite3.OperationalError("Turn metadata requires foreign key enforcement")
             con.execute("pragma secure_delete=ON")
             con.execute("begin immediate")
         else:
@@ -480,6 +515,8 @@ def database_rows(path: Path, ids=None, *, clean=False, logs_only=False, project
             pending = global_setting_rows(con, path, ids, clean, projects.clean if projects is not None else None)
         else:
             tables = schema(con)
+            if kind == "turn_metadata" and not supported_turn_metadata(con, tables):
+                return [f"Unsupported turn metadata schema (preserved): {path.name}"]
         for table, columns in tables.items():
             if projects is not None:
                 column = {"projects": "id", "project_roots": "project_id",
@@ -494,7 +531,7 @@ def database_rows(path: Path, ids=None, *, clean=False, logs_only=False, project
                 continue
             if table in SAFE_TABLES:
                 continue
-            if not supported_table_schema(con, kind, table, columns):
+            if kind != "turn_metadata" and not supported_table_schema(con, kind, table, columns):
                 if con.execute(f"select 1 from {quote(table)} limit 1").fetchone():
                     pending.append(f"Unsupported table schema (preserved): {path.name}/{table}")
                 continue
@@ -520,6 +557,8 @@ def database_rows(path: Path, ids=None, *, clean=False, logs_only=False, project
                 con.execute(f"delete from {quote(table)} where {where}", params)
             elif con.execute(f"select 1 from {quote(table)} where {where} limit 1", params).fetchone():
                 pending.append(f"Remaining: {path.name}/{table}")
+        if clean and kind == "turn_metadata" and not con.total_changes:
+            return pending
         if clean:
             if kind == "catalog" and "local_thread_catalog_metadata" in tables and "catalog_revision" in tables["local_thread_catalog_metadata"]:
                 con.execute("update local_thread_catalog_metadata set catalog_revision=catalog_revision+1")
@@ -998,11 +1037,16 @@ def list_threads(storage):
     known_ids = {r[0] for r in records.values()}
     for path in databases(storage):
         kind = family(path)
-        if kind not in {"catalog", "thread_history", "summaries"}:
+        if kind not in {"catalog", "thread_history", "summaries", "turn_metadata"}:
             continue
         with connect(path) as con:
             tables = schema(con)
-            if kind == "catalog" and "local_thread_catalog" in tables:
+            if kind == "turn_metadata":
+                if not supported_turn_metadata(con, tables):
+                    continue
+                rows = [(tid, None, 0, "") for (tid,) in con.execute("select distinct rollout from turns")
+                        if isinstance(tid, str) and UUID.fullmatch(tid)]
+            elif kind == "catalog" and "local_thread_catalog" in tables:
                 cols = tables["local_thread_catalog"]
                 if not {"thread_id", "host_id"} <= cols:
                     raise ValueError(f"Unsupported catalog schema: {path}")

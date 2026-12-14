@@ -852,6 +852,111 @@ class AutomaticCleanupTests(CleanupFixture):
             self.assertEqual(source.read_text(),"KEEP")
 
 
+class TurnMetadataTests(CleanupFixture):
+    name = "turn_metadata_1.sqlite"
+
+    def cache(self, *, name=None, cascade="ON DELETE CASCADE", key="rollout,turn_id"):
+        return self.db(name or self.name, f"""
+            PRAGMA journal_mode=WAL;
+            PRAGMA user_version=4096;
+            CREATE TABLE turns (
+                id INTEGER PRIMARY KEY, rollout TEXT NOT NULL, turn_id TEXT NOT NULL,
+                position INTEGER NOT NULL, final_agent_ordinal INTEGER, UNIQUE({key}));
+            CREATE INDEX private_turns ON turns(rollout) WHERE position<0;
+            CREATE TABLE facts (
+                turn INTEGER NOT NULL REFERENCES turns(id) {cascade}, ordinal INTEGER NOT NULL,
+                fact_index INTEGER NOT NULL, item_id TEXT, payload BLOB,
+                PRIMARY KEY(turn,ordinal,fact_index));
+            CREATE INDEX unsupported ON facts(turn) WHERE payload IS NULL;
+            INSERT INTO turns VALUES (1,'{T1}','shared',0,4), (2,'{T1}','pending',-1,NULL),
+                                     (3,'{T2}','shared',0,4);
+            INSERT INTO facts VALUES (1,0,0,'a',CAST('DELETE_ME' AS BLOB)), (1,0,1,'b',NULL),
+                                     (2,1,0,NULL,X'01'), (3,0,0,'keep',X'02');
+        """)
+
+    def test_selected_removes_completed_and_pending_turns_and_finishes_transcript_cleanup(self):
+        cache = self.cache()
+        paths = {tid: self.file(self.home / "sessions" / f"rollout-{tid}.jsonl", "{}\n") for tid in (T1, T2)}
+        state = self.db("state_5.sqlite", "CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT)")
+        with closing(sqlite3.connect(state)) as con, con:
+            con.executemany("INSERT INTO threads VALUES (?,?)", [(tid, str(p)) for tid, p in paths.items()])
+        index = self.file(self.home / "session_index.jsonl",
+                          "".join(json.dumps({"id": tid, "thread_name": "chat"}) + "\n" for tid in paths))
+        records = app.load_codex_records()
+        self.assertCountEqual([r.record_id for r in records], [T1, T2])
+        self.assertIn(f"Remaining: {self.name}/turns", cc.inspect_remaining(self.storage, {T1}))
+        self.assertEqual(app.cleanup_records([r for r in records if r.record_id == T1], records, full=False), [])
+        self.assertEqual(self.rows(cache, "turns"), [(3, T2, "shared", 0, 4)])
+        self.assertEqual(self.rows(cache, "facts"), [(3, 0, 0, "keep", b"\x02")])
+        self.assertNotIn(b"DELETE_ME", cache.read_bytes())
+        self.assertFalse(paths[T1].exists())
+        self.assertTrue(paths[T2].exists())
+        self.assertEqual(json.loads(index.read_text())["id"], T2)
+        self.assertEqual([r.record_id for r in app.load_codex_records()], [T2])
+        self.assertEqual(cc.inspect_remaining(self.storage, {T1}), [])
+
+    def test_metadata_only_retry_merges_unindexed_rollout_and_ignores_invalid_id(self):
+        cache = self.cache()
+        self.db(self.name, "INSERT INTO turns VALUES (4,'bad-id','x',0,NULL)")
+        p = self.file(self.home / "archived_sessions" / f"rollout-{T2}.jsonl", "{}\n")
+        self.assertCountEqual([(r[0], r[2]) for r in cc.list_threads(self.storage)], [(T1, ""), (T2, str(p))])
+        self.assertEqual(cc.delete_selected(self.storage, {T1}, [""]), [])
+        self.assertEqual([r[0] for r in cc.list_threads(self.storage)], [T2])
+        self.assertEqual([r[0] for r in self.rows(cache, "facts")], [3])
+        self.assertTrue(p.exists())
+
+    def test_full_clears_orphan_facts_and_truncates_wal(self):
+        cache = self.cache(name="sqlite/" + self.name)
+        self.db("sqlite/" + self.name, "INSERT INTO facts VALUES (99,0,0,NULL,X'03')")
+        self.assertEqual(cc.delete_selected(self.storage, {T1, T2}, []), [])
+        self.assertEqual(cc.inspect_remaining(self.storage), [f"Remaining: {self.name}/facts"])
+        self.assertEqual(app.clean_privacy_traces(), (1, []))
+        self.assertEqual(self.rows(cache, "turns"), [])
+        self.assertEqual(self.rows(cache, "facts"), [])
+        self.assertEqual(cc.inspect_remaining(self.storage), [])
+        wal = Path(str(cache) + "-wal")
+        self.assertFalse(wal.exists() and wal.stat().st_size)
+
+    def test_full_cleanup_removes_all_turns_and_facts_and_can_run_again(self):
+        cache = self.cache()
+        self.assertEqual(app.clean_privacy_traces(), (1, []))
+        self.assertEqual(self.rows(cache, "turns"), [])
+        self.assertEqual(self.rows(cache, "facts"), [])
+        self.assertEqual(app.clean_privacy_traces(), (0, []))
+        self.assertNotIn(b"DELETE_ME", cache.read_bytes())
+        self.assertEqual(list(self.home.iterdir()), [cache])
+
+    def test_common_cleanup_and_unrelated_selection_keep_metadata(self):
+        cache = self.cache()
+        before = cache.read_bytes()
+        self.assertEqual(app.clean_common_traces(), (1, []))
+        self.assertEqual(cache.read_bytes(), before)
+        self.assertEqual(cc.delete_selected(self.storage, {"shared"}, []), [])
+        self.assertEqual(cache.read_bytes(), before)
+        self.assertEqual(len(self.rows(cache, "turns")), 3)
+        self.assertEqual(len(self.rows(cache, "facts")), 4)
+
+    def test_unknown_cache_versions_and_schema_changes_are_preserved(self):
+        for change in ("PRAGMA user_version=4097", "ALTER TABLE turns ADD COLUMN extra",
+                       "ALTER TABLE facts ADD COLUMN extra AS (payload)", "CREATE TABLE other(value)",
+                       "CREATE TRIGGER unexpected AFTER DELETE ON turns BEGIN DELETE FROM facts; END",
+                       "no cascade", "different key", "new filename"):
+            with self.subTest(change=change):
+                name = "turn_metadata_2.sqlite" if change == "new filename" else self.name
+                cache = self.cache(name=name, cascade="" if change == "no cascade" else "ON DELETE CASCADE",
+                                   key="turn_id,rollout" if change == "different key" else "rollout,turn_id")
+                if change not in ("no cascade", "different key", "new filename"):
+                    self.db(name, change)
+                before = cache.read_bytes()
+                self.assertEqual(cc.list_threads(self.storage), [])
+                for ids in ({T1}, None):
+                    warnings = cc.inspect_remaining(self.storage, ids)
+                    self.assertTrue(any("preserved" in msg and name in msg for msg in warnings), warnings)
+                    self.assertEqual(cc.database_rows(cache, ids, clean=True), warnings)
+                    self.assertEqual(cache.read_bytes(), before)
+                cache.unlink()
+
+
 class AttachmentCleanupTests(CleanupFixture):
     coverage = "local_thread_catalog_history_coverage"
 

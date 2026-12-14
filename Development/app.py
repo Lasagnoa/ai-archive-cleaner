@@ -18,7 +18,7 @@ from tkinter import messagebox, ttk
 import psutil
 
 
-APP_VERSION = "1.2.4"
+APP_VERSION = "1.2.5"
 APP_NAME = f"AI Archive Cleaner {APP_VERSION}"
 
 COLOR_BG = "#171a1e"
