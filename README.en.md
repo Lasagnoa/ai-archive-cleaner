@@ -13,6 +13,7 @@ Click a title or its checkbox, then choose Delete. Shared logs/caches and unused
 
 - Codex transcripts, indexes, SQLite records, JSON state and known chat-owned artifacts are matched by ID. The cleaner supports legacy JSON, account-specific state and version 1 of the desktop global SQLite database.
 - Codex turn metadata in `turn_metadata_1.sqlite` (format 4096) is also removed by chat ID. If an earlier version stopped during cleanup, select the affected chats again. When only metadata remains and the title is unavailable, the list shows `History: <chat ID>`.
+- The selection check includes chats that have only an untitled index entry or turn history. Drafts and descriptions belonging to other chats are kept even when their text mentions a selected chat ID.
 - Explicitly mapped chat folders in `Documents/Codex` include any Git repositories and uncommitted files inside them. Registered workspaces, directories shared with retained chats, and external working directories are protected.
 - Project registration cleanup checks retained chat IDs, project assignments and working directories. When a retained chat cannot be located, registrations are preserved.
 - Claude Code cleanup covers local transcripts, session-specific subagents and tool outputs, prompt history, file checkpoints, attachments and known desktop Code metadata. The default directory and `CLAUDE_CONFIG_DIR` are supported. Project memory, authentication, trust and MCP configuration are preserved. [Anthropic's storage reference](https://code.claude.com/docs/en/claude-directory)
@@ -23,6 +24,7 @@ Click a title or its checkbox, then choose Delete. Shared logs/caches and unused
 Readonly files are retried after changing only their readonly attribute. No ACL changes or elevation are used. Links and junctions inside cleanup targets are unlinked without traversing their destinations. Links in ancestor paths, unknown reparse points, and protected directory overlaps are rejected.
 Independent cleanup steps continue after failures. Unknown nonempty databases/tables are preserved and reported. Nonempty `cleanup_backups`, `memories_extensions`, and `worktrees` require manual review because they can contain configuration or actual working data.
 The result dialog shows all errors, including partial completion. Individual deletion failures are not counted as completely successful.
+If an artifact folder cannot be read during selective Codex cleanup, the cleaner keeps the transcript and reports the error. Resolve the error and select the chat again to retry.
 
 This is not a disk sanitization tool. SQLite cleanup uses secure_delete, VACUUM, and WAL truncation, but deallocated sectors, restore points, previous backups, arbitrary exported copies, and cloud history are outside its scope. Whole-disk backup behavior depends on the backup software. Retaining app login allows account-side information to be downloaded again. Future unknown storage formats or mixed authentication stores are not guaranteed to be fully scrubbed.
 

@@ -186,17 +186,14 @@ class CleanupTests(CleanupFixture):
         selected = self.file(self.storage.documents / "task/output.json", "private")
         other = self.file(self.storage.documents / "other/output.json", "KEEP")
         external = self.file(self.root / "outside/service.py", "KEEP")
-        with patch.object(app, "codex_storage", return_value=self.storage), \
-             patch.object(app, "load_codex_records", return_value=[]):
-            self.assertEqual(app.load_records(), [])
-            rec = app.CleanRecord(app.PROVIDER_CODEX_DOCS, "task", "task", str(selected.parent), 0)
-            count, errors = app.delete_selected_records([rec])
-            self.assertEqual(count, 0)
-            self.assertTrue(errors)
-            bad = app.CleanRecord(app.PROVIDER_CODEX_DOCS, "external", "external", str(external), 0)
+        self.assertEqual(app.load_records(), [])
+        chat = app.CleanRecord(app.PROVIDER_CODEX, T1, "chat", "", 0)
+        for path in (selected.parent, external):
+            bad = app.CleanRecord("unsupported", "external", "external", str(path), 0)
             count, errors = app.delete_selected_records([bad])
             self.assertEqual(count, 0)
             self.assertTrue(errors)
+            self.assertEqual(app.delete_selected_records([chat, bad]), (0, ["Unsupported record type"]))
         self.assertEqual(selected.read_text(), "private")
         self.assertEqual(other.read_text(), "KEEP")
         self.assertEqual(external.read_text(), "KEEP")
@@ -367,6 +364,19 @@ class CleanupTests(CleanupFixture):
         self.assertTrue(any("Remaining owned item" in e for e in errors))
         self.assertTrue(owned.exists())
 
+    def test_unreadable_artifact_folder_is_reported_before_removing_transcript(self):
+        transcript = self.file(self.home / "sessions" / f"{T1}.jsonl")
+        artifact = self.file(self.home / "visualizations" / T1 / "report.txt")
+        real_scandir = os.scandir
+        def scan(path):
+            if Path(path) == self.home / "visualizations":
+                raise PermissionError("fixture scan denied")
+            return real_scandir(path)
+        with patch.object(os, "scandir", side_effect=scan):
+            errors = cc.delete_selected(self.storage, {T1}, [str(transcript)])
+        self.assertTrue(any("fixture scan denied" in error for error in errors))
+        self.assertTrue(artifact.exists() and transcript.exists())
+
     def test_selected_database_error_preserves_rollout_for_retry(self):
         self.state()
         p = self.file(self.home / "sessions/task.jsonl")
@@ -467,6 +477,90 @@ class CleanupTests(CleanupFixture):
         self.db("sqlite/codex-dev.db", f"CREATE TABLE local_thread_catalog(host_id TEXT,thread_id TEXT,display_title TEXT); INSERT INTO local_thread_catalog VALUES('local','{T1}','display title');")
         self.assertEqual(cc.list_threads(self.storage)[0][1], "display title")
 
+    def test_null_and_empty_rollout_merge_with_one_transcript(self):
+        for n, path in [(5, "NULL"), (6, "''")]:
+            self.db(f"state_{n}.sqlite", f"CREATE TABLE threads(id TEXT, rollout_path TEXT); "
+                    f"INSERT INTO threads VALUES('{T1}',{path})")
+        transcript = self.file(self.home / "sessions" / f"{T1}.jsonl")
+        self.assertEqual([(r[0], r[2]) for r in cc.list_threads(self.storage)], [(T1, str(transcript))])
+
+    def test_untitled_index_and_turn_only_history_prevent_accidental_full_cleanup(self):
+        self.file(self.home / "session_index.jsonl", '\ufeff' + json.dumps({"id": T1}) + "\n")
+        self.db("thread_history_1.sqlite", f"CREATE TABLE thread_turns(thread_id TEXT); "
+                f"INSERT INTO thread_turns VALUES('{T2}')")
+        self.assertCountEqual([r.record_id for r in app.load_records()], [T1, T2])
+
+    def test_unreadable_index_cannot_be_treated_as_empty(self):
+        (self.home / "session_index.jsonl").mkdir()
+        with self.assertRaises(OSError):
+            app.load_records()
+
+    def test_out_of_range_timestamp_does_not_break_the_list(self):
+        self.assertEqual(app.CleanRecord(app.PROVIDER_CODEX, T1, "task", "", 10**20).updated_label, "")
+
+    def test_readonly_transcript_can_be_removed_but_directory_cannot(self):
+        path = self.file(self.home / "sessions" / f"{T1}.jsonl")
+        path.chmod(stat.S_IREAD)
+        self.assertEqual(cc.delete_selected(self.storage, {T1}, [str(path)]), [])
+        self.assertFalse(path.exists())
+        keep = self.file(path / "file.txt")
+        with self.assertRaises(ValueError):
+            cc.remove_path(path, self.home, file_only=True)
+        self.assertTrue(keep.exists())
+
+    def test_transcript_path_cannot_authorize_removing_a_directory(self):
+        state = self.state()
+        keep = self.file(self.home / "sessions" / f"{T1}.jsonl" / "important.txt", "KEEP")
+        self.assertTrue(cc.delete_selected(self.storage, {T1}, [str(keep.parent)]))
+        self.assertEqual(keep.read_text(), "KEEP")
+        self.assertEqual(len(self.rows(state, "threads")), 2)
+
+    def test_duplicate_scan_does_not_delete_another_chats_transcript(self):
+        selected = self.file(self.home / "sessions" / f"rollout-{T1}.jsonl")
+        kept = self.file(self.home / "sessions" / f"rollout-{T2}-{T1}.jsonl", "KEEP")
+        current = app.load_records()
+        self.assertEqual(app.cleanup_records([r for r in current if r.record_id == T1], current, full=False), [])
+        self.assertFalse(selected.exists())
+        self.assertEqual(kept.read_text(), "KEEP")
+
+    def test_duplicate_scan_respects_retained_database_registration(self):
+        self.file(self.home / "sessions" / f"{T1}.jsonl")
+        kept = self.file(self.home / "archived_sessions" / f"{T1}.jsonl", "KEEP")
+        state = self.db("state_5.sqlite", "CREATE TABLE threads(id TEXT, rollout_path TEXT)")
+        with closing(sqlite3.connect(state)) as con, con:
+            con.execute("INSERT INTO threads VALUES(?,?)", (T2, str(kept)))
+        current = app.load_records()
+        errors = app.cleanup_records([r for r in current if r.record_id == T1], current, full=False)
+        self.assertTrue(errors)
+        self.assertEqual(kept.read_text(), "KEEP")
+
+    def test_retained_thread_values_may_mention_deleted_id(self):
+        maps = {name: {T1: "remove", T2: f"reference to {T1}"} for name in
+                ("thread-descriptions-v1", "composer-prompt-drafts-v2", "thread-workspace-root-hints",
+                 "thread-projectless-output-directories")}
+        self.assertEqual(cc.cleaned_global(maps, {T1}), {k: {T2: v[T2]} for k, v in maps.items()})
+
+    def test_database_trigger_cannot_delete_a_protected_setting(self):
+        state = self.state()
+        self.db(state.name, "CREATE TRIGGER changed AFTER DELETE ON threads BEGIN "
+                "DELETE FROM remote_control_enrollments; END")
+        self.assertTrue(cc.delete_selected(self.storage, {T1}, []))
+        self.assertEqual(self.rows(state, "remote_control_enrollments"), [("KEEP",)])
+        self.assertEqual(len(self.rows(state, "threads")), 2)
+
+    def test_unrelated_selection_does_not_change_catalog_revision_or_rewrite_db(self):
+        catalog = self.db("sqlite/codex.db", f"""
+            CREATE TABLE local_thread_catalog(host_id TEXT, thread_id TEXT);
+            INSERT INTO local_thread_catalog VALUES('local','{T2}');
+            CREATE TABLE local_thread_catalog_metadata(catalog_revision INT);
+            INSERT INTO local_thread_catalog_metadata VALUES(1);
+        """)
+        before = catalog.read_bytes()
+        self.assertEqual(cc.delete_selected(self.storage, {T1}, []), [])
+        self.assertEqual(catalog.read_bytes(), before)
+        self.assertEqual(cc.delete_selected(self.storage, {T2}, []), [])
+        self.assertEqual(self.rows(catalog, "local_thread_catalog_metadata"), [(2,)])
+
     def test_invalid_index_preserves_transcript_for_retry(self):
         self.state()
         p = self.file(self.home / "sessions" / f"rollout-{T1}.jsonl", "{}\n")
@@ -565,18 +659,15 @@ class CleanupTests(CleanupFixture):
 
     def test_app_partial_failure_is_not_counted_as_completed(self):
         rec = app.CleanRecord(app.PROVIDER_CODEX, T1, "fixture", "", 0)
-        with patch.object(app, "codex_storage", return_value=self.storage), \
-             patch.object(cc, "delete_selected", return_value=["partial failure"]):
+        with patch.object(cc, "delete_selected", return_value=["partial failure"]):
             count, errors = app.delete_selected_records([rec])
         self.assertEqual(count, 0)
         self.assertTrue(errors)
 
-    def test_claude_full_cleanup_preserves_history_and_config(self):
+    def test_codex_only_cleanup_preserves_claude_history_and_config(self):
         history = self.file(self.user / ".claude/history.jsonl", '{"sessionId":"orphan","display":"private"}\n')
         cfg = self.file(self.user / ".claude.json", '{"oauthAccount":{"keep":"KEEP"}}')
-        with patch.object(app, "home", return_value=self.user), patch.object(app, "codex_privacy_data_present", return_value=False), \
-             patch.object(app, "claude_desktop_code_sessions_paths", return_value=[]):
-            count, errors = app.clean_privacy_traces()
+        count, errors = app.clean_privacy_traces()
         self.assertEqual((count, errors), (0, []))
         self.assertIn('orphan', history.read_text())
         self.assertEqual(json.loads(cfg.read_text()), {"oauthAccount": {"keep": "KEEP"}})
@@ -594,7 +685,6 @@ class DesktopGlobalStateTests(CleanupFixture):
             CREATE TABLE settings(scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
                                   PRIMARY KEY(scope,key)) WITHOUT ROWID;
         """)
-        self.enterContext(patch.object(app, "codex_storage", return_value=self.storage))
 
     def settings(self, entries):
         with closing(sqlite3.connect(self.db_path)) as con:
@@ -735,6 +825,66 @@ class DesktopGlobalStateTests(CleanupFixture):
 
 
 class AutomaticCleanupTests(CleanupFixture):
+    def test_retained_catalog_cwd_protects_folder_even_with_separate_state_record(self):
+        keep = self.file(self.storage.documents / "2026-11-24/shared/src/file.txt", "KEEP")
+        self.file(self.home / ".codex-global-state.json", json.dumps({
+            "thread-projectless-output-directories": {T1: str(keep.parent.parent)}}))
+        self.db("state_5.sqlite", f"CREATE TABLE threads(id TEXT, rollout_path TEXT); "
+                f"INSERT INTO threads VALUES('{T1}',NULL),('{T2}','sessions/other.jsonl')")
+        catalog = self.db("sqlite/codex.db", "CREATE TABLE local_thread_catalog(host_id TEXT,thread_id TEXT,cwd TEXT)")
+        with closing(sqlite3.connect(catalog)) as con, con:
+            con.execute("INSERT INTO local_thread_catalog VALUES('local',?,?)", (T2, str(keep.parent)))
+        current = app.load_records()
+        self.assertEqual(app.cleanup_records([r for r in current if r.record_id == T1], current, full=False), [])
+        self.assertEqual(keep.read_text(), "KEEP")
+
+    def test_claude_directory_named_like_transcript_is_preserved(self):
+        keep = self.file(self.user / ".claude/projects/p" / f"{T1}.jsonl" / "important.txt", "KEEP")
+        with self.assertRaises(ValueError):
+            app.load_claude_records()
+        self.assertEqual(keep.read_text(), "KEEP")
+
+    def test_claude_bom_does_not_hide_shared_working_folder(self):
+        keep = self.file(self.storage.documents / "2026-11-24/shared/file.txt", "KEEP")
+        self.file(self.home / ".codex-global-state.json", json.dumps({
+            "thread-projectless-output-directories": {T1: str(keep.parent)}}))
+        self.file(self.home / "sessions" / f"{T1}.jsonl")
+        self.file(self.user / ".claude/projects/p" / f"{T2}.jsonl", "\ufeff" + json.dumps({"cwd": str(keep.parent)}))
+        current = app.load_records()
+        self.assertEqual(app.cleanup_records([r for r in current if r.record_id == T1], current, full=False), [])
+        self.assertEqual(keep.read_text(), "KEEP")
+
+    def test_claude_malformed_index_is_reported_and_transcript_retained(self):
+        folder = self.user / ".claude/projects/p"
+        transcript = self.file(folder / f"{T1}.jsonl", "{}")
+        index = self.file(folder / "sessions-index.json", '{"entries":[null]}')
+        current = app.load_records()
+        errors = app.cleanup_records(current, current, full=True)
+        self.assertTrue(any("Unsupported Claude sessions index" in msg for msg in errors))
+        self.assertTrue(transcript.exists())
+        self.assertEqual(index.read_text(), '{"entries":[null]}')
+
+    def test_retained_claude_chat_without_location_protects_project_registrations(self):
+        self.file(self.user / ".claude/projects/p" / f"{T2}.jsonl", "{}")
+        state = self.db("state_5.sqlite", f"CREATE TABLE threads(id TEXT); INSERT INTO threads VALUES('{T1}'); "
+                        "CREATE TABLE projects(id TEXT); INSERT INTO projects VALUES('keep')")
+        current = app.load_records()
+        self.assertEqual(app.cleanup_records([r for r in current if r.record_id == T1], current, full=False), [])
+        self.assertEqual(self.rows(state, "projects"), [("keep",)])
+
+    def test_invalid_project_registration_does_not_skip_independent_cleanup(self):
+        data = {"local-projects": {"project": None}}
+        settings = self.file(self.home / ".codex-global-state.json", json.dumps(data))
+        log = self.file(self.home / "log/old.txt")
+        self.file(self.home / "sessions" / f"{T2}.jsonl", "{}")
+        self.file(self.user / ".claude/projects/p" / f"{T1}.jsonl", "{}")
+        current = app.load_records()
+        errors = app.cleanup_records([r for r in current if r.record_id == T1], current, full=False)
+        self.assertTrue(any("Unsupported local project" in msg for msg in errors))
+        self.assertFalse(log.exists())
+        self.assertEqual(json.loads(settings.read_text()), data)
+        self.assertEqual([r.record_id for r in app.load_records()], [T2])
+
     def test_chat_created_during_confirmation_keeps_its_files_and_project(self):
         self.file(self.home / "sessions" / (T1 + ".jsonl"))
         gui = Mock()
@@ -936,6 +1086,17 @@ class TurnMetadataTests(CleanupFixture):
         self.assertEqual(len(self.rows(cache, "turns")), 3)
         self.assertEqual(len(self.rows(cache, "facts")), 4)
 
+    def test_two_independent_unique_keys_are_not_the_supported_composite_key(self):
+        path = self.cache()
+        self.db(self.name, """
+            DROP TABLE turns;
+            CREATE TABLE turns (
+                id INTEGER PRIMARY KEY, rollout TEXT NOT NULL, turn_id TEXT NOT NULL,
+                position INTEGER NOT NULL, final_agent_ordinal INTEGER, UNIQUE(turn_id), UNIQUE(rollout));
+        """)
+        self.assertTrue(cc.database_rows(path, clean=True))
+        self.assertEqual(len(self.rows(path, "facts")), 4)
+
     def test_unknown_cache_versions_and_schema_changes_are_preserved(self):
         for change in ("PRAGMA user_version=4097", "ALTER TABLE turns ADD COLUMN extra",
                        "ALTER TABLE facts ADD COLUMN extra AS (payload)", "CREATE TABLE other(value)",
@@ -962,10 +1123,6 @@ class AttachmentCleanupTests(CleanupFixture):
 
     def setUp(self):
         super().setUp()
-        self.enterContext(patch.object(app, "codex_storage", return_value=self.storage))
-        self.enterContext(patch.object(app, "home", return_value=self.user))
-        self.enterContext(patch.object(app, "appdata_local", return_value=self.storage.local))
-        self.enterContext(patch.object(app, "appdata_roaming", return_value=self.storage.roaming))
         self.rollouts = {tid: self.file(self.home / "sessions" / f"rollout-{tid}.jsonl") for tid in (T1, T2)}
         self.payload_file = self.file(self.root / "project/attachment.txt", "KEEP")
         self.state_db = self.db("state_5.sqlite", """

@@ -108,9 +108,9 @@ def reject_links(path: Path) -> None:
             raise ValueError(f"Link/reparse point is not a cleanup target: {part}")
 
 
-def checked(path: Path, root: Path, *, allow_root: bool = False, allow_leaf_link: bool = False) -> Path:
+def checked(path: Path, root: Path, *, allow_leaf_link: bool = False) -> Path:
     path, root = lexical(path), lexical(root)
-    if not beneath(path, root) or (path == root and not allow_root):
+    if root not in path.parents:
         raise ValueError(f"Outside cleanup boundary: {path}")
     if root == Path(root.anchor):
         raise ValueError(f"Drive roots cannot be cleanup boundaries: {root}")
@@ -118,7 +118,7 @@ def checked(path: Path, root: Path, *, allow_root: bool = False, allow_leaf_link
     return path
 
 
-def remove_path(path: Path, root: Path) -> None:
+def remove_path(path: Path, root: Path, *, file_only=False) -> None:
     path = checked(path, root, allow_leaf_link=True)
     try:
         info = path.lstat()
@@ -134,6 +134,8 @@ def remove_path(path: Path, root: Path) -> None:
         else:
             path.unlink()
     elif stat.S_ISDIR(info.st_mode):
+        if file_only:
+            raise ValueError(f"Expected a file (preserved): {path}")
         errors = []
         for child in list(path.iterdir()):
             try:
@@ -155,18 +157,8 @@ def remove_path(path: Path, root: Path) -> None:
             path.unlink()
 
 
-def remove_contents(path: Path, root: Path) -> None:
-    path = checked(path, root, allow_root=True)
-    if not path.exists():
-        return
-    errors = []
-    for child in list(path.iterdir()):
-        try:
-            remove_path(child, root)
-        except (OSError, ValueError) as exc:
-            errors.append(str(exc))
-    if errors:
-        raise OSError("\n".join(errors))
+def raise_walk_error(error):
+    raise error
 
 
 def files_under(path: Path):
@@ -176,7 +168,7 @@ def files_under(path: Path):
     if path.is_file():
         yield path
         return
-    for base, dirs, files in os.walk(path, followlinks=False, onerror=lambda e: (_ for _ in ()).throw(e)):
+    for base, dirs, files in os.walk(path, followlinks=False, onerror=raise_walk_error):
         for name in dirs + files:
             reject_links(Path(base) / name)
         for name in files:
@@ -457,13 +449,15 @@ def supported_table_schema(con, kind, table, columns):
 
 def supported_turn_metadata(con, tables):
     # Validate both sides before allowing a cascading delete.
+    if (con.execute("pragma user_version").fetchone() != (4096,)
+            or tables.keys() != RULES["turn_metadata"].keys()):
+        return False
     turn_key = con.execute("""
-        SELECT col.name, col.coll FROM pragma_index_list('turns') idx, pragma_index_xinfo(idx.name) col
+        SELECT idx.name, col.name, col.coll FROM pragma_index_list('turns') idx, pragma_index_xinfo(idx.name) col
         WHERE idx.origin='u' AND col.key ORDER BY col.seqno
     """).fetchall()
-    return (con.execute("pragma user_version").fetchone() == (4096,)
-            and tables.keys() == RULES["turn_metadata"].keys()
-            and turn_key == [("rollout", "BINARY"), ("turn_id", "BINARY")]
+    return (len(turn_key) == 2 and turn_key[0][0] == turn_key[1][0]
+            and [col[1:] for col in turn_key] == [("rollout", "BINARY"), ("turn_id", "BINARY")]
             and not con.execute("select 1 from sqlite_schema where type in ('trigger','view')").fetchone()
             and all(supported_table_schema(con, "turn_metadata", name, cols)
                     for name, cols in tables.items()))
@@ -491,6 +485,12 @@ def predicates(kind, table, columns, ids):
     return " AND ".join(parts) or "1", params
 
 
+def prevent_trigger_writes(action, table, column, database, source):
+    if source is not None and action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
 def database_rows(path: Path, ids=None, *, clean=False, logs_only=False, projects=None):
     kind = family(path)
     if logs_only and kind != "logs":
@@ -502,6 +502,8 @@ def database_rows(path: Path, ids=None, *, clean=False, logs_only=False, project
     pending = []
     with connect(path, readonly=not clean) as con, con:
         if clean:
+            # Only direct writes to known tables and the validated foreign key cascade are allowed.
+            con.set_authorizer(prevent_trigger_writes)
             if kind == "turn_metadata":
                 con.execute("pragma foreign_keys=ON")
                 if con.execute("pragma foreign_keys").fetchone() != (1,):
@@ -557,9 +559,7 @@ def database_rows(path: Path, ids=None, *, clean=False, logs_only=False, project
                 con.execute(f"delete from {quote(table)} where {where}", params)
             elif con.execute(f"select 1 from {quote(table)} where {where} limit 1", params).fetchone():
                 pending.append(f"Remaining: {path.name}/{table}")
-        if clean and kind == "turn_metadata" and not con.total_changes:
-            return pending
-        if clean:
+        if clean and con.total_changes:
             if kind == "catalog" and "local_thread_catalog_metadata" in tables and "catalog_revision" in tables["local_thread_catalog_metadata"]:
                 con.execute("update local_thread_catalog_metadata set catalog_revision=catalog_revision+1")
             con.commit()
@@ -662,7 +662,12 @@ def cleaned_global(data, ids=None):
             data[key] = {k: {**v, "pendingThreadAssignmentIds": filter_ids(v["pendingThreadAssignmentIds"], ids)}
                          if k.startswith("local:") and isinstance(v, dict) and "pendingThreadAssignmentIds" in v else v
                          for k, v in data[key].items()}
-        elif ids is not None and name in ("prompt-history", "thread-user-activity-times-v1") and isinstance(data[key], dict):
+        elif ids is not None and name in (
+                "prompt-history", "thread-user-activity-times-v1", "thread-descriptions-v1",
+                "composer-prompt-drafts-v1", "composer-prompt-drafts-v2", "thread-project-assignments",
+                "thread-workspace-root-hints", "thread-projectless-output-directories",
+        ) and isinstance(data[key], dict):
+            # Values are free text or paths and can mention another chat's ID.
             data[key] = {k: v for k, v in data[key].items() if not contains_id(k, ids)
                          or (name == "thread-user-activity-times-v1" and not k.startswith('["local",'))}
         elif ids is not None and name.startswith("search-mcp-context:"):
@@ -743,7 +748,7 @@ def replacement_file(path, root):
         temp.replace(path)
     finally:
         if temp.exists():
-            remove_path(temp, root)
+            remove_path(temp, root, file_only=True)
 
 
 def rewrite_json(path, root, transform):
@@ -795,6 +800,15 @@ def metadata_ids(storage, ids):
     return ids | {client for client, servers in bindings.items() if servers <= ids}
 
 
+def local_thread_locations(con, kind, tables):
+    table, id_col = ("threads", "id") if kind == "state" else ("local_thread_catalog", "thread_id")
+    columns = tables.get(table, set())
+    if id_col in columns:
+        fields = [quote(col) if col in columns else "NULL" for col in (id_col, "project_id", "cwd")]
+        where = " where host_id='local'" if kind == "catalog" else ""
+        yield from con.execute(f"select {','.join(fields)} from {quote(table)}{where}")
+
+
 def projectless_outputs(storage, ids, keep_paths=()):
     """Find explicitly mapped projectless outputs, rejecting ambiguous ownership."""
     mappings = {}
@@ -827,22 +841,24 @@ def projectless_outputs(storage, ids, keep_paths=()):
                     folder = folder.parent
                 mappings.setdefault(tid, set()).add(folder)
 
-    paths = databases(storage)
     selected_ids = mappings if ids is None else ids
+    if not mappings.keys() & selected_ids:
+        return []
     other_chat_paths = [lexical(Path(cwd)) for tid, cwd in hints if tid not in selected_ids]
-    for db in (p for p in paths if family(p) == "state"):
+    for db in databases(storage):
+        kind = family(db)
+        if kind not in ("state", "catalog"):
+            continue
         with connect(db) as con:
             tables = schema(con)
-            if "path" in tables.get("project_roots", set()):
+            if kind == "state" and "path" in tables.get("project_roots", set()):
                 for (path,) in con.execute("select path from project_roots"):
                     collect_paths(path)
-            cols = tables.get("threads", set())
-            if {"id", "cwd"} <= cols:
-                for tid, cwd in con.execute("select id,cwd from threads where cwd is not null"):
-                    if tid not in selected_ids and isinstance(cwd, str) and Path(cwd).is_absolute():
-                        other_chat_paths.append(lexical(Path(cwd)))
+            for tid, _, cwd in local_thread_locations(con, kind, tables):
+                if tid not in selected_ids and isinstance(cwd, str) and Path(cwd).is_absolute():
+                    other_chat_paths.append(lexical(Path(cwd)))
     targets = []
-    for tid in (mappings if ids is None else ids):
+    for tid in selected_ids:
         values = mappings.get(tid, set())
         if len(values) > 1:
             raise ValueError(f"Conflicting projectless output paths for {tid}")
@@ -1016,7 +1032,8 @@ def cleanup_all(storage, *, logs_only=False, keep_paths=()):
 
 def list_threads(storage):
     records = {}
-    for path in databases(storage):
+    paths = databases(storage)
+    for path in paths:
         if family(path) != "state":
             continue
         with connect(path) as con:
@@ -1029,13 +1046,13 @@ def list_threads(storage):
                 tid, title, rollout, archived, updated, cwd, name = row
                 if rollout and not Path(rollout).is_absolute():
                     rollout = str(transcript_path(storage.home, rollout))
-                key = (tid, rollout)
+                key = (tid, rollout or "")
                 if key not in records or (updated or 0) > records[key][4]:
                     records[key] = (tid, name or title or tid, rollout or "", archived or 0, updated or 0, cwd or "")
     # A deleted transcript may leave only a Desktop catalog or history projection.
     # Keep these selectable so a retry does not require wiping every other task.
     known_ids = {r[0] for r in records.values()}
-    for path in databases(storage):
+    for path in paths:
         kind = family(path)
         if kind not in {"catalog", "thread_history", "summaries", "turn_metadata"}:
             continue
@@ -1053,16 +1070,14 @@ def list_threads(storage):
                 fields = ("thread_id", "display_title", "source_updated_at", "cwd")
                 rows = con.execute("select " + ",".join(quote(c) if c in cols else "NULL" for c in fields)
                                    + " from local_thread_catalog where host_id='local'").fetchall()
+            elif kind == "thread_history":
+                rows = [(tid, None, 0, "") for table in RULES[kind] if "thread_id" in tables.get(table, ())
+                        for (tid,) in con.execute(f"select distinct thread_id from {quote(table)}")]
+            elif kind == "summaries" and {"host_key", "thread_id"} <= tables.get("thread_turn_summaries", set()):
+                rows = [(tid, None, 0, "") for (tid,) in con.execute(
+                    "select distinct thread_id from thread_turn_summaries where host_key='local' OR host_key LIKE 'local:%'")]
             else:
-                table = "thread_items" if kind == "thread_history" else "thread_turn_summaries"
-                if table not in tables or "thread_id" not in tables[table]:
-                    continue
-                where = ""
-                if kind == "summaries":
-                    if "host_key" not in tables[table]:
-                        continue
-                    where = " where host_key='local' OR host_key LIKE 'local:%'"
-                rows = [(t, None, 0, "") for (t,) in con.execute(f"select distinct thread_id from {quote(table)}{where}")]
+                continue
             for tid, title, updated, cwd in rows:
                 if kind == "catalog" and (tid, "") in records:
                     records[(tid, "")] = (tid, title or records[(tid, "")][1], "", 0, updated or 0, cwd or "")
@@ -1099,20 +1114,23 @@ def delete_selected(storage, ids: set[str], rollout_paths: list[str], *, keep_pa
         return []
     result = Result()
     # Resolve allowed transcript paths before making any database changes.
-    paths = []
+    paths = {}
     for value in rollout_paths:
         if not value:
             continue  # DB-only orphan row can still be removed.
         p = lexical(transcript_path(storage.home, value))
         root = next((r for r in [storage.home / "sessions", storage.home / "archived_sessions"]
                      if beneath(p, lexical(r)) and p != lexical(r)), None)
+        match = UUID.search(p.name)
         if root is None:
             result.errors.append(f"Outside transcript boundary: {p}")
-        elif p.suffix != ".jsonl" or (UUID.search(p.name) and not contains_id(p.name, ids)):
+        elif p.suffix != ".jsonl" or (match and match[0] not in ids):
             result.errors.append(f"Transcript ownership mismatch (preserved): {p}")
-        else:
-            result.step(str(p), lambda p=p, root=root: checked(p, root))
-            paths.append((p, root))
+        elif result.step(str(p), lambda: checked(p, root)):
+            if p.is_dir():
+                result.errors.append(f"Expected a transcript file (preserved): {p}")
+            else:
+                paths[p] = root
     if result.errors:
         return result.errors
     owned_outputs = result.step("Projectless output discovery", lambda: projectless_outputs(storage, ids, keep_paths)) or []
@@ -1123,9 +1141,10 @@ def delete_selected(storage, ids: set[str], rollout_paths: list[str], *, keep_pa
     for root in (storage.home / "sessions", storage.home / "archived_sessions"):
         def find_transcripts(root=root):
             for p in files_under(root):
-                if p.suffix == ".jsonl" and contains_id(p.name, ids):
-                    if not any(lexical(p) == lexical(existing) for existing, _ in paths):
-                        paths.append((p, root))
+                # Use the same leading UUID as list_threads, even if a name mentions other IDs.
+                match = UUID.search(p.name)
+                if p.suffix == ".jsonl" and match and match[0] in ids:
+                    paths[lexical(p)] = root
         result.step(str(root), find_transcripts)
     if result.errors:
         return result.errors
@@ -1156,36 +1175,31 @@ def delete_selected(storage, ids: set[str], rollout_paths: list[str], *, keep_pa
         if family(path) == "global":
             pending = result.step(str(path), lambda p=path: database_rows(p, refs, clean=True))
             result.errors.extend(pending or [])
-    # Only explicit task-named directories/files: never infer ownership from cwd.
-    for name in OWNED_DIRS:
-        root = storage.home / name
-        if root.exists():
-            def prune_owned(root=root):
-                reject_links(root)
-                for base, dirs, files in os.walk(root, followlinks=False):
-                    for child in dirs + files:
-                        p = Path(base) / child
-                        if contains_id(p.name, ids):
-                            result.step(str(p), lambda p=p: delete_target(p, storage.home, storage))
-                            if child in dirs:
-                                dirs.remove(child)
-            result.step(str(root), prune_owned)
-    # Verification must inspect the same owned paths, including empty directories.
-    for name in OWNED_DIRS:
-        root = storage.home / name
-        if root.exists():
-            def verify_owned(root=root):
-                reject_links(root)
-                for base, dirs, files in os.walk(root, followlinks=False):
-                    for child in dirs + files:
-                        if contains_id(child, ids):
-                            result.errors.append(f"Remaining owned item: {Path(base) / child}")
-            result.step(str(root), verify_owned)
+
+    def process_owned(root, verify):
+        reject_links(root)
+        for base, dirs, files in os.walk(root, followlinks=False, onerror=raise_walk_error):
+            owned = {child for child in dirs + files if contains_id(child, ids)}
+            dirs[:] = [child for child in dirs if child not in owned]
+            for child in dirs:
+                reject_links(Path(base) / child)
+            for child in owned:
+                path = Path(base) / child
+                if verify:
+                    result.errors.append(f"Remaining owned item: {path}")
+                else:
+                    result.step(str(path), lambda: delete_target(path, storage.home, storage))
+
+    for verify in (False, True):
+        for name in OWNED_DIRS:
+            root = storage.home / name
+            if root.exists():
+                result.step(str(root), lambda: process_owned(root, verify))
     if not result.errors:
-        for path, root in paths:
-            result.step(str(path), lambda p=path, r=root: remove_path(p, r))
-    for path, _ in paths:
-        if path.exists():
+        for path, root in paths.items():
+            result.step(str(path), lambda: remove_path(path, root, file_only=True))
+    for path in paths:
+        if os.path.lexists(path):
             result.errors.append(f"Remaining transcript: {path}")
     pending = result.step("Verification", lambda: inspect_remaining(storage, ids, metadata_refs=refs))
     result.errors.extend(pending or [])

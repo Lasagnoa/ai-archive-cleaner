@@ -18,7 +18,7 @@ from tkinter import messagebox, ttk
 import psutil
 
 
-APP_VERSION = "1.2.5"
+APP_VERSION = "1.2.6"
 APP_NAME = f"AI Archive Cleaner {APP_VERSION}"
 
 COLOR_BG = "#171a1e"
@@ -35,7 +35,6 @@ COLOR_SCROLL_DISABLED = "#252b33"
 STRINGS = {
     "ja": {
         "provider_codex": "Codex",
-        "provider_codex_docs": "Codex生成物",
         "provider_claude": "Claude",
         "none": "なし",
         "size_failed": "取得失敗",
@@ -66,7 +65,6 @@ STRINGS = {
     },
     "en": {
         "provider_codex": "Codex",
-        "provider_codex_docs": "Codex Artifacts",
         "provider_claude": "Claude",
         "none": "None",
         "size_failed": "Failed",
@@ -115,7 +113,6 @@ def tr(key: str, **kwargs) -> str:
 
 
 PROVIDER_CODEX = tr("provider_codex")
-PROVIDER_CODEX_DOCS = tr("provider_codex_docs")
 PROVIDER_CLAUDE = tr("provider_claude")
 
 
@@ -153,7 +150,10 @@ class CleanRecord:
     def updated_label(self) -> str:
         if not self.updated_at:
             return ""
-        return datetime.fromtimestamp(self.updated_at).strftime("%Y-%m-%d %H:%M")
+        try:
+            return datetime.fromtimestamp(self.updated_at).strftime("%Y-%m-%d %H:%M")
+        except (OSError, OverflowError, ValueError):
+            return ""
 
     @property
     def size_label(self) -> str:
@@ -349,11 +349,9 @@ def strip_windows_extended_prefix(value: str) -> str:
 def load_codex_thread_names() -> dict[str, str]:
     path = codex_index_path()
     cc.reject_links(path)
-    if not path.exists():
-        return {}
     names = {}
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as f:
+        with path.open(encoding="utf-8-sig", errors="replace") as f:
             for line in f:
                 try:
                     item = json.loads(line)
@@ -363,9 +361,13 @@ def load_codex_thread_names() -> dict[str, str]:
                     continue
                 thread_id = item.get("id")
                 thread_name = item.get("thread_name")
-                if isinstance(thread_id, str) and isinstance(thread_name, str) and thread_name.strip():
+                if not isinstance(thread_id, str) or not thread_id.strip():
+                    continue
+                if isinstance(thread_name, str) and thread_name.strip():
                     names[thread_id] = thread_name.strip()
-    except OSError:
+                else:
+                    names.setdefault(thread_id, "")
+    except FileNotFoundError:
         pass
     return names
 
@@ -378,7 +380,8 @@ def load_codex_records() -> list[CleanRecord]:
         status=tr("archived") if archived else tr("normal"),
     ) for tid, title, path, archived, updated, cwd in cc.list_threads(codex_storage())]
     known = {r.record_id for r in records}
-    records.extend(CleanRecord(PROVIDER_CODEX, tid, title, "", 0) for tid, title in names.items() if tid not in known)
+    records.extend(CleanRecord(PROVIDER_CODEX, tid, title or f"History: {tid}", "", 0)
+                   for tid, title in names.items() if tid not in known)
     return records
 
 
@@ -405,13 +408,12 @@ def normalize_title(title: str, fallback: str) -> str:
     return normalized
 
 
-def summarize_claude_jsonl(path: Path) -> tuple[str, str, str]:
+def summarize_claude_jsonl(path: Path) -> tuple[str, str]:
     explicit_title = ""
     first_user_text = ""
     cwd = ""
-    session_id = path.stem
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as f:
+        with path.open(encoding="utf-8-sig", errors="replace") as f:
             for line in f:
                 try:
                     item = json.loads(line)
@@ -433,7 +435,7 @@ def summarize_claude_jsonl(path: Path) -> tuple[str, str, str]:
     except OSError:
         pass
 
-    return session_id, normalize_title(explicit_title or first_user_text, path.stem), cwd
+    return normalize_title(explicit_title or first_user_text, path.stem), cwd
 
 
 def load_claude_records() -> list[CleanRecord]:
@@ -451,7 +453,7 @@ def load_claude_records() -> list[CleanRecord]:
         stamp = row.get("timestamp") or 0
         updated = stamp / 1000 if isinstance(stamp, (int, float)) else 0
         if transcript:
-            _, title, location = summarize_claude_jsonl(transcript)
+            title, location = summarize_claude_jsonl(transcript)
             cwd = location or cwd
             updated = transcript.stat().st_mtime
         records.append(CleanRecord(PROVIDER_CLAUDE, sid, title, str(transcript or ""),
@@ -479,9 +481,9 @@ def display_path_text(value: str) -> str:
 
 
 def delete_selected_records(records, keep_paths=()):
-    ids = {r.record_id for r in records if r.provider == PROVIDER_CODEX}
-    if len(ids) == 0 and records:
+    if any(r.provider != PROVIDER_CODEX for r in records):
         return 0, ["Unsupported record type"]
+    ids = {r.record_id for r in records}
     errors = cc.delete_selected(codex_storage(), ids, [r.path for r in records], keep_paths=keep_paths)
     return (0 if errors else len(records)), errors
 
@@ -505,11 +507,15 @@ def cleanup_records(selected, current, *, full):
     full = full and not kept
     errors = cc.Result()
     paths = {cc.lexical(Path(r.cwd)) for r in kept if r.cwd and Path(r.cwd).is_absolute()}
+    retained_claude = [r.cwd for r in kept if r.provider == PROVIDER_CLAUDE]
     claude_paths = {cc.lexical(Path(r.cwd)) for r in current if r.provider == PROVIDER_CLAUDE
                     and r.cwd and Path(r.cwd).is_absolute()}
     codex = [r for r in selected if r.provider == PROVIDER_CODEX]
     retained_transcripts = {cc.lexical(Path(r.path)) for r in kept if r.provider == PROVIDER_CODEX and r.path}
-    if any(r.path and cc.lexical(Path(r.path)) in retained_transcripts for r in codex):
+    # The duplicate scan also finds files whose leading UUID belongs to a selected chat.
+    codex_ids = {r.record_id for r in codex}
+    if (any(r.path and cc.lexical(Path(r.path)) in retained_transcripts for r in codex)
+            or any((match := cc.UUID.search(path.name)) and match[0] in codex_ids for path in retained_transcripts)):
         return ["A transcript is shared with a retained chat. Its registration must be checked."]
     if full:
         result = errors.step("Codex", lambda: clean_privacy_traces(claude_paths))
@@ -517,7 +523,7 @@ def cleanup_records(selected, current, *, full):
     else:
         result = errors.step("Codex", lambda: delete_selected_records(codex, paths | claude_paths))
         errors.errors.extend(result[1] if result else [])
-        if not errors.errors:
+        if not errors.errors and all(Path(cwd).is_absolute() for cwd in retained_claude):
             pending = errors.step("Codex projects", lambda: project_cleanup.prune(
                 codex_storage(), [r for r in kept if r.provider == PROVIDER_CODEX], paths))
             errors.errors.extend(pending or [])
@@ -526,7 +532,7 @@ def cleanup_records(selected, current, *, full):
     claude = {r.record_id for r in selected if r.provider == PROVIDER_CLAUDE}
     pending = errors.step("Claude Code", lambda: cl.cleanup(claude_home(), claude_json_path(),
                           claude_desktop_code_sessions_paths(), claude, full=full, common=True,
-                          retained_cwds=[r.cwd for r in kept if r.provider == PROVIDER_CLAUDE]))
+                          retained_cwds=retained_claude))
     errors.errors.extend(pending or [])
     return errors.errors
 
@@ -563,7 +569,6 @@ class App(tk.Tk):
         self.heading_press_x = 0
         self.heading_reorder_ready = False
         self.heading_long_press_job = ""
-        self.heading_drop_index = 0
         self.drop_indicator: tk.Frame | None = None
 
         self._setup_theme()
@@ -593,19 +598,6 @@ class App(tk.Tk):
             "TButton",
             background=[("active", COLOR_BUTTON_ACTIVE), ("pressed", COLOR_PANEL)],
             foreground=[("disabled", COLOR_MUTED)],
-        )
-        style.configure(
-            "TCheckbutton",
-            background=COLOR_BG,
-            foreground=COLOR_TEXT,
-            indicatorcolor=COLOR_PANEL,
-            focuscolor=COLOR_ACCENT,
-        )
-        style.map(
-            "TCheckbutton",
-            background=[("active", COLOR_BG)],
-            foreground=[("disabled", COLOR_MUTED)],
-            indicatorcolor=[("selected", COLOR_ACCENT), ("!selected", COLOR_PANEL)],
         )
         style.configure(
             "TEntry",
@@ -833,7 +825,6 @@ class App(tk.Tk):
             return
         index = max(0, min(index, len(positions) - 1))
         x = positions[index]
-        self.heading_drop_index = index
         self.drop_indicator.place(x=x - 1, y=0, width=2, height=self.tree.winfo_height())
         self.drop_indicator.lift()
 
@@ -848,7 +839,6 @@ class App(tk.Tk):
         self.heading_dragging = False
         self.heading_press_x = event.x
         self.heading_reorder_ready = False
-        self.heading_drop_index = 0
         self.hide_drop_indicator()
         if self.heading_long_press_job:
             self.after_cancel(self.heading_long_press_job)
@@ -920,16 +910,6 @@ class App(tk.Tk):
                 os.startfile(path if path.is_dir() else path.parent)
             return "break"
         return None
-
-    def move_display_column(self, source_column: str, target_column: str) -> None:
-        if not source_column or not target_column or source_column == target_column:
-            return
-        columns = list(self.current_display_columns())
-        if source_column not in columns or target_column not in columns:
-            return
-        columns.remove(source_column)
-        columns.insert(columns.index(target_column), source_column)
-        self.tree["displaycolumns"] = columns
 
     def move_display_column_to_index(self, source_column: str, boundary_index: int) -> None:
         if not source_column:
@@ -1052,7 +1032,7 @@ class App(tk.Tk):
         except Exception as exc:
             messagebox.showerror(APP_NAME, str(exc))
             return
-        running_apps = sorted(set(running_images))
+        running_apps = list(running_images)
         if codex_desktop_pids:
             running_apps.insert(0, "ChatGPT.exe (Codex)")
         if claude_node_pids:
@@ -1064,7 +1044,7 @@ class App(tk.Tk):
             ):
                 return
             try:
-                stop_processes(sorted(set(running_images)), codex_desktop_pids + claude_node_pids)
+                stop_processes(running_images, codex_desktop_pids + claude_node_pids)
             except Exception as exc:
                 messagebox.showerror(APP_NAME, str(exc))
                 self.refresh()

@@ -22,8 +22,12 @@ def session_ids(root):
             sid = entry.stem if entry.suffix == ".jsonl" else entry.name
             if cc.UUID.fullmatch(sid):
                 cc.reject_links(entry)
-                if entry.is_dir() or entry.suffix == ".jsonl":
-                    found.setdefault(sid, set()).add(project)
+                if entry.suffix == ".jsonl":
+                    if not entry.is_file():
+                        raise ValueError(f"Expected a Claude transcript file: {entry}")
+                elif not entry.is_dir():
+                    raise ValueError(f"Expected a Claude session directory: {entry}")
+                found.setdefault(sid, set()).add(project)
     return found
 
 
@@ -58,18 +62,22 @@ def cleanup(root, config, desktop_stores, wanted, *, full=False, common=False, r
     if any(not cc.UUID.fullmatch(sid) for sid in ids):
         raise ValueError("Invalid Claude session ID")
 
-    def remove(path, boundary=root):
-        cc.remove_path(path, boundary)
+    def remove(path, boundary=root, *, file_only=False):
+        cc.remove_path(path, boundary, file_only=file_only)
         if os.path.lexists(path):
             raise OSError(f"Remaining Claude session data: {path}")
 
     if common:
-        for name in ("debug", "cache/changelog.md"):
-            result.step(name, lambda: remove(root / name))
-    per_session = ("file-history", "image-cache", "uploads", "dev-mods", "session-env", "tasks")
+        result.step("debug", lambda: remove(root / "debug"))
+        result.step("cache/changelog.md", lambda: remove(root / "cache/changelog.md", file_only=True))
+    shared = ("file-history", "image-cache", "uploads")
+    per_session = ("dev-mods", "session-env", "tasks")
     if full:
-        for name in ("file-history", "image-cache", "uploads", "paste-cache", "usage-data", "stats-cache.json"):
+        for name in shared + ("paste-cache", "usage-data"):
             result.step(name, lambda: remove(root / name))
+        result.step("stats-cache.json", lambda: remove(root / "stats-cache.json", file_only=True))
+    else:
+        per_session += shared
     for sid in ids:
         for name in per_session:
             result.step(name, lambda: remove(root / name / sid))
@@ -77,9 +85,11 @@ def cleanup(root, config, desktop_stores, wanted, *, full=False, common=False, r
             result.step(str(folder / sid), lambda: remove(folder / sid))
 
     def prune_index(data):
-        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+        if (not isinstance(data, dict) or not isinstance(data.get("entries"), list)
+                or not all(isinstance(row, dict) and isinstance(row.get("sessionId"), str)
+                           for row in data["entries"])):
             raise ValueError("Unsupported Claude sessions index")
-        return {**data, "entries": [row for row in data["entries"] if row.get("sessionId") not in ids and not full]}
+        return {**data, "entries": [] if full else [row for row in data["entries"] if row["sessionId"] not in ids]}
 
     for project in projects(root):
         index = project / "sessions-index.json"
@@ -93,7 +103,7 @@ def cleanup(root, config, desktop_stores, wanted, *, full=False, common=False, r
                 data = json.loads(path.read_text(encoding="utf-8-sig"))
                 if isinstance(data, dict) and isinstance(data.get("cliSessionId"), str):
                     if data["cliSessionId"] in ids or (full and cc.UUID.fullmatch(data["cliSessionId"])):
-                        remove(path, store)
+                        remove(path, store, file_only=True)
             result.step(str(path), desktop_entry)
     def config_state(data):
         if not isinstance(data, dict):
@@ -120,12 +130,12 @@ def cleanup(root, config, desktop_stores, wanted, *, full=False, common=False, r
     history = root / "history.jsonl"
     if history.exists():
         if full:
-            remove(history)
+            remove(history, file_only=True)
         elif ids:
             cc.filter_jsonl(history, root, "sessionId", ids)
     for sid in ids:
         for folder in sessions.get(sid, ()):
-            result.step(str(folder), lambda: remove(folder / (sid + ".jsonl")))
+            result.step(str(folder), lambda: remove(folder / (sid + ".jsonl"), file_only=True))
     for project in projects(root):
         if (project / "sessions-index.json").exists():
             index = project / "sessions-index.json"
@@ -133,7 +143,7 @@ def cleanup(root, config, desktop_stores, wanted, *, full=False, common=False, r
             if data != prune_index(data):
                 result.errors.append(f"Remaining Claude index entries: {index}")
             elif data.get("entries") == [] and all(p == index for p in project.iterdir()):
-                remove(index)
+                remove(index, file_only=True)
         if not any(project.iterdir()):
             project.rmdir()
     if ids.intersection(session_ids(root)) or ids.intersection(read_history(root)):

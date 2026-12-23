@@ -93,16 +93,15 @@ def unused_projects(storage, retained, external_paths=()):
                 if {"project_id", "path"} <= tables.get("project_roots", set()):
                     for pid, root in con.execute("select project_id,path from project_roots"):
                         remember(pid, root)
-            table, id_col = ("threads", "id") if kind == "state" else ("local_thread_catalog", "thread_id")
-            cols = tables.get(table, set())
-            if id_col in cols:
-                fields = [cc.quote(col) if col in cols else "NULL" for col in (id_col, "project_id", "cwd")]
-                where = " where host_id='local'" if kind == "catalog" else ""
-                for row in con.execute(f"select {','.join(fields)} from {cc.quote(table)}{where}"):
-                    thread(*row)
+            for row in cc.local_thread_locations(con, kind, tables):
+                thread(*row)
     for name, val in cc.stored_settings(storage):
-        if name == "local-projects" and isinstance(val, dict):
+        if name == "local-projects":
+            if not isinstance(val, dict):
+                raise ValueError("Unsupported local project list (preserved)")
             for pid, project in val.items():
+                if not isinstance(project, dict) or not isinstance(project.get("rootPaths", []), list):
+                    raise ValueError("Unsupported local project registration (preserved)")
                 remember(pid)
                 for root in project.get("rootPaths", []):
                     remember(pid, root)
